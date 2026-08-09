@@ -1,7 +1,7 @@
 function fish_greeting
     if not set -q fish_greeting
-        set -l line1 (_ 'Welcome to fish, the friendly interactive shell')
-        set -l line2 \n(printf (_ 'Type %shelp%s for instructions on how to use fish') (set_color green) (set_color --reset))
+        set -l line1 '欢迎来到 kfish，内核级交互式 shell'
+        set -l line2 \n(printf '输入 %shelp%s 获取 kfish 使用说明，输入 %skill%s 体验内核级力量' (set_color green) (set_color --reset) (set_color red) (set_color --reset))
         set -g fish_greeting "$line1$line2"
     end
 
