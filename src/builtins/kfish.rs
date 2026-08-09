@@ -443,8 +443,8 @@ fn parse_hex(s: &str, out: &mut Vec<u8>) {
     }
 }
 
-/// reinit: restart init (pid 1). default sends SIGTERM (systemd shuts down /
-/// reboots); -k sends SIGKILL which panics the kernel.
+/// reinit: clean usermode restart. pid1 re-executes /sbin/init via the kernel
+/// module; the kernel does not panic and CPUs are not reset.
 pub fn reinit(
     parser: &mut Parser,
     streams: &mut IoStreams,
@@ -453,25 +453,22 @@ pub fn reinit(
     let cmd = argv[0];
     let argc = argv.len();
 
-    let shortopts: &wstr = L!("hk");
-    let longopts: &[WOption] = &[
-        wopt(L!("help"), NoArgument, 'h'),
-        wopt(L!("kill"), NoArgument, 'k'),
-    ];
+    let shortopts: &wstr = L!("h");
+    let longopts: &[WOption] = &[wopt(L!("help"), NoArgument, 'h')];
 
-    let mut mode = 0;
+    let mode = 0;
     let mut w = WGetopter::new(shortopts, longopts, argv);
     while let Some(c) = w.next_opt() {
         match c {
             'h' => {
-                streams.out.appendln(L!("usage: reinit [-k|--kill]"));
+                streams.out.appendln(L!("usage: reinit"));
                 streams.out.appendln(
-                    L!("restarts init (pid 1). default: SIGTERM (systemd shutdown/reboot).\n\
-                        -k: SIGKILL, panics the kernel. This will NOT be kind."),
+                    L!("clean usermode restart: pid 1 re-executes /sbin/init.\n\
+                        usermode services are re-initialized; the kernel does not\n\
+                        panic and CPUs are not reset."),
                 );
                 return Ok(SUCCESS);
             }
-            'k' => mode = 1,
             '?' => {
                 builtin_unknown_option(parser, streams, cmd, argv[w.wopt_index - 1], false);
                 return Err(STATUS_INVALID_ARGS);
@@ -488,11 +485,7 @@ pub fn reinit(
         return no_module(cmd);
     };
 
-    if mode == 1 {
-        eprintf!("reinit: WARNING: SIGKILL to init will panic the kernel!\n");
-    } else {
-        eprintf!("reinit: WARNING: restarting init - the system will go down!\n");
-    }
+    eprintf!("reinit: WARNING: restarting usermode - all sessions will be torn down!\n");
 
     let mut req = KfReinitReq { mode };
     match do_ioctl(&fd, KF_IO_REINIT, &mut req) {

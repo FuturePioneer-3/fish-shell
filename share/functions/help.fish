@@ -91,13 +91,16 @@ function help --description 'Show help for the kfish shell'
 
         case reinit
             printf '%s\n' \
-                'reinit - 重启 init（内核级）' \
+                'reinit - 干净重启用户态（内核级）' \
                 '' \
                 '用法:' \
-                '  reinit       给 init(pid 1) 发 SIGTERM，systemd 执行关机/重启' \
-                '  reinit -k    给 init 发 SIGKILL，内核直接 panic' \
+                '  reinit    pid1 重新 exec /sbin/init，用户态服务全部重新拉起' \
                 '' \
-                '警告: 这两个操作都会让系统立刻宕机/重启！'
+                '原理: 放行 init 的 SIGKILL 并拦截 "kill init" panic，' \
+                '      emergency_sync 刷盘后让 pid1 重跑 systemd。' \
+                '      内核态不重启、CPU 不复位。' \
+                '' \
+                '警告: 用户态所有会话/进程会被切断重建！'
 
         case peek
             printf '%s\n' \

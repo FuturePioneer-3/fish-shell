@@ -29,8 +29,7 @@
 | `vimacpi PORT VALUE` | 直接写 ACPI 端口（如 `vimacpi 0x80 0x2`） | 🔴 高 |
 | `vimacpi reset` | 通过 0xCF9 强制 ACPI 复位，直接重启机器 | 🔴 极高 |
 | `asm HEXBYTES...` | 把裸 x86_64 机器码植入内核线程并执行（`asm c3` 为无害 ret） | 🔴 极高 |
-| `reinit` | 给 init(pid 1) 发 SIGTERM（systemd 关机/重启） | 🔴 极高 |
-| `reinit -k` | 给 init 发 SIGKILL，内核直接 panic | 🔴 极高 |
+| `reinit` | 干净重启用户态：pid1 重新 exec init，内核不 panic、CPU 不复位 | 🔴 极高 |
 | `peek PID ADDR [LEN]` | 跨进程读取任意进程虚拟内存并 hexdump | 🔴 高 |
 
 全部命令均由 kfish 自带的内建命令（builtin）实现，不再依赖外部 `kfish_tool`。
@@ -64,7 +63,7 @@ const KF_IO_ACPI:   u32 = 0x40084b05; // _IOW('K',5,struct kf_acpi_req{port,valu
 - **`kill`**：默认暴力回收页表，`-b [LEVEL]` / `--level N` 指定层级（0=清 PTE、1=清零 PTE 页、2=丢弃 PMD、3=丢弃 PUD/P4D），`-s/--signal` 退回普通 `libc::kill`，`-l` 列出信号。
 - **`vimacpi`**：`PORT VALUE` 两个参数写端口；`reset` 走 0xCF9 强制复位。
 - **`asm`**：`-f FILE` 从文件读、或直接给十六进制字节；上限 4096 字节。
-- **`reinit`**：`-k/--kill` 切换 SIGKILL/panic 模式。
+- **`reinit`**：干净重启用户态——kprobe 拆 init 的 SIGKILL 过滤 + 拦截 "Attempted to kill init" panic，pid1 重新 `kernel_execve("/sbin/init")`，内核不 panic、CPU 不复位。
 - **`peek`**：默认读 64 字节，可指定 LEN（1–4096），输出带 ASCII 的 hexdump。
 
 参数解析遵循 fish 的 `WGetopter` 约定（`-h/--help` 自动路由），错误统一走 `eprintf!` + `STATUS_CMD_ERROR`。
@@ -260,12 +259,13 @@ kfish asm -q 90 90 c3        # quiet 模式（不打印确认）
 
 > 任何错误字节都可能 panic 内核！先备份，建议虚拟机测试。
 
-### reinit — 重启 init
+### reinit — 干净重启用户态
 
 ```bash
-kfish reinit                 # SIGTERM init → systemd 正常关机/重启
-kfish reinit -k              # SIGKILL init → 内核 panic
+kfish reinit              # pid1 重新 exec /sbin/init，用户态干净重启
 ```
+
+原理（参考 test_mod）：内核会过滤发给 init 的 SIGKILL，且 init 死亡会触发 panic。kfish 用 kretprobe 钩 `prepare_signal` 放行 SIGKILL，再用 kprobe 拦截 "Attempted to kill init!" panic，改为 `emergency_sync()` 刷盘后让 pid1 重新 `kernel_execve("/sbin/init")`——内核态不重启、CPU 不复位，用户态服务全部重新拉起。
 
 ### peek — 跨进程读内存
 
@@ -302,7 +302,7 @@ A：内核模块必须匹配当前内核版本，重新 `cd kernel-module && mak
 
 1. **`kill` 暴力模式**：绕过常规信号/退出路径直接回收页表，进程无法清理，可能留下脏状态、数据丢失。
 2. **`asm`**：任意内核代码执行，写错一行直接 panic，**等于主机崩溃**。
-3. **`reinit -k` / `vimacpi reset`**：不可逆，立即让机器重启/宕机。
+3. **`reinit` / `vimacpi reset`**：不可逆，立即让机器重启/宕机。
 4. **`peek`**：可读任意进程内存（含其他用户/root 进程），属敏感越权能力。
 5. 本项目仅供学习内核原理使用；对任何后果概不负责。
 

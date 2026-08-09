@@ -19,6 +19,9 @@
 #include <linux/kthread.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/kprobes.h>
+#include <linux/binfmts.h>
+#include <linux/reboot.h>
 #include <asm/pgtable_types.h>
 #include <asm/io.h>
 #include <asm/pgalloc.h>
@@ -256,6 +259,159 @@ static int kf_ioctl_asm(void __user *arg)
 	return 0;
 }
 
+/*
+ * ============ reinit: clean usermode restart ============
+ * Goal: restart init (pid 1) WITHOUT panicking the kernel or resetting CPUs.
+ *
+ * Why the stock kernel can't do this: the kernel filters fatal signals
+ * (SIGKILL/SIGSTOP) sent to pid 1 in prepare_signal(), and if init ever
+ * dies it calls panic("Attempted to kill init!"). So a plain send_sig()
+ * to pid 1 silently does nothing.
+ *
+ * Our approach (inspired by test_mod):
+ *   1. kretprobe on prepare_signal(): force-allow SIGKILL aimed at pid 1.
+ *   2. kprobe on panic(): when the message is "Attempted to kill init!",
+ *      redirect control to kf_reinit_user() instead of dying.
+ *   3. kf_reinit_user(): emergency_sync() (flush disk) then kernel_execve()
+ *      "/sbin/init" so the SAME pid 1 process re-executes systemd and the
+ *      usermode is cleanly re-initialized. Kernel state and CPUs are
+ *      untouched - a true "usermode restart".
+ */
+
+#define SIGKILL 9
+#define KILL_INIT_PANIC_PREFIX "Attempted to kill init"
+
+struct kf_probe_data {
+	int sig;
+	pid_t target_pid;
+};
+
+static struct kretprobe kf_prepare_signal_krp;
+static struct kprobe kf_panic_kp;
+static atomic_t kf_reinit_armed = ATOMIC_INIT(0);
+
+static int kf_prepare_signal_entry(struct kretprobe_instance *ri,
+				   struct pt_regs *regs)
+{
+	struct kf_probe_data *data = (struct kf_probe_data *)ri->data;
+
+	data->sig = (int)regs->di;
+	data->target_pid = 0;
+	if (regs->si) {
+		struct task_struct *p = (struct task_struct *)regs->si;
+		data->target_pid = p->pid;
+	}
+	return 0;
+}
+
+static int kf_prepare_signal_ret(struct kretprobe_instance *ri,
+				 struct pt_regs *regs)
+{
+	struct kf_probe_data *data = (struct kf_probe_data *)ri->data;
+
+	if (atomic_read(&kf_reinit_armed) &&
+	    data->sig == SIGKILL && data->target_pid == 1) {
+		pr_info("reinit: force-allowing SIGKILL to pid 1\n");
+		regs->ax = 1;
+	}
+	return 0;
+}
+
+static noinline void kf_reinit_user(void)
+{
+	static const char *const argv[] = { "/sbin/init", NULL };
+	static const char *const envp[] = { "HOME=/", "TERM=linux",
+					    "PATH=/sbin:/usr/sbin:/bin:/usr/bin",
+					    NULL };
+
+	pr_info("reinit: init killed, re-initializing usermode...\n");
+	/* Flush the filesystem before wiping usermode. */
+	{
+		struct kprobe kp_sync = { .symbol_name = "emergency_sync" };
+		if (!register_kprobe(&kp_sync) && kp_sync.addr) {
+			void (*sync_fn)(void) = (void (*)(void))kp_sync.addr;
+			sync_fn();
+			unregister_kprobe(&kp_sync);
+		} else {
+			pr_warn("reinit: could not resolve emergency_sync\n");
+		}
+	}
+
+	/* Resolve kernel_execve (not exported) via a temporary kprobe. */
+	{
+		struct kprobe kp_exec = { .symbol_name = "kernel_execve" };
+		if (!register_kprobe(&kp_exec) && kp_exec.addr) {
+			int (*exec_fn)(const char *, const char *const *,
+				       const char *const *) =
+				(int (*)(const char *, const char *const *,
+					 const char *const *))kp_exec.addr;
+			unregister_kprobe(&kp_exec);
+			pr_info("reinit: pid 1 re-executing /sbin/init\n");
+			exec_fn("/sbin/init", argv, envp);
+		} else {
+			pr_err("reinit: could not resolve kernel_execve\n");
+		}
+	}
+
+	pr_err("reinit: usermode re-init failed, hanging\n");
+	for (;;)
+		schedule();
+}
+
+static int kf_panic_hook(struct kprobe *p, struct pt_regs *regs)
+{
+	const char *fmt;
+
+	if (!atomic_read(&kf_reinit_armed))
+		return 0;
+
+	fmt = (const char *)regs->di;
+	if (fmt && strncmp(fmt, KILL_INIT_PANIC_PREFIX,
+			   sizeof(KILL_INIT_PANIC_PREFIX) - 1) == 0) {
+		pr_info("reinit: intercepting panic('Attempted to kill init!')\n");
+		instruction_pointer_set(regs, (unsigned long)&kf_reinit_user);
+		return 1; /* skip the real panic */
+	}
+	return 0;
+}
+
+static int kf_reinit_install(void)
+{
+	int ret;
+
+	memset(&kf_prepare_signal_krp, 0, sizeof(kf_prepare_signal_krp));
+	kf_prepare_signal_krp.handler = kf_prepare_signal_ret;
+	kf_prepare_signal_krp.entry_handler = kf_prepare_signal_entry;
+	kf_prepare_signal_krp.data_size = sizeof(struct kf_probe_data);
+	kf_prepare_signal_krp.maxactive = 20;
+	kf_prepare_signal_krp.kp.symbol_name = "prepare_signal";
+
+	ret = register_kretprobe(&kf_prepare_signal_krp);
+	if (ret < 0) {
+		pr_err("reinit: register_kretprobe(prepare_signal) failed: %d\n", ret);
+		return ret;
+	}
+
+	memset(&kf_panic_kp, 0, sizeof(kf_panic_kp));
+	kf_panic_kp.symbol_name = "panic";
+	kf_panic_kp.pre_handler = kf_panic_hook;
+
+	ret = register_kprobe(&kf_panic_kp);
+	if (ret < 0) {
+		pr_err("reinit: register_kprobe(panic) failed: %d\n", ret);
+		unregister_kretprobe(&kf_prepare_signal_krp);
+		return ret;
+	}
+
+	return 0;
+}
+
+static void kf_reinit_remove(void)
+{
+	unregister_kprobe(&kf_panic_kp);
+	unregister_kretprobe(&kf_prepare_signal_krp);
+}
+
 static int kf_ioctl_reinit(void __user *arg)
 {
 	struct kf_reinit_req req;
@@ -269,10 +425,8 @@ static int kf_ioctl_reinit(void __user *arg)
 		return -ESRCH;
 
 	pr_info("reinit: restarting init (pid 1), mode %d\n", req.mode);
-	if (req.mode == 1)
-		send_sig(SIGKILL, init, 0);
-	else
-		send_sig(SIGTERM, init, 0);
+	atomic_set(&kf_reinit_armed, 1);
+	send_sig(SIGKILL, init, 0);
 	return 0;
 }
 
@@ -446,12 +600,21 @@ static int __init kf_init(void)
 	}
 	device_create(kf_class, NULL, kf_devno, NULL, KF_DEV_NAME);
 
+	/* Install reinit probes (prepare_signal + panic hook). If this fails we
+	 * still load: only the reinit feature is degraded. */
+	ret = kf_reinit_install();
+	if (ret)
+		pr_warn("reinit: probes not installed (%d), reinit will not work\n", ret);
+	else
+		pr_info("reinit: probes installed (clean usermode restart enabled)\n");
+
 	pr_info("kfish kernel module loaded (%d:%d)\n", MAJOR(kf_devno), MINOR(kf_devno));
 	return 0;
 }
 
 static void __exit kf_exit(void)
 {
+	kf_reinit_remove();
 	device_destroy(kf_class, kf_devno);
 	class_destroy(kf_class);
 	cdev_del(&kf_cdev);
