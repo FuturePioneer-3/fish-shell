@@ -1,0 +1,14 @@
+[Unit]
+Description=kfish kernel module loader
+After=systemd-modules-load.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/insmod /lib/modules/$(/usr/bin/uname -r)/kfish.ko
+ExecStartPost=/usr/bin/chmod 666 /dev/kfish
+ExecStop=/usr/bin/rmmod kfish
+
+[Install]
+WantedBy=multi-user.target

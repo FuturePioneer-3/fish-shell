@@ -274,6 +274,10 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
         func: jobs::jobs,
     },
     BuiltinData {
+        name: L!("kfish"),
+        func: kfish::kfish,
+    },
+    BuiltinData {
         name: L!("math"),
         func: math::math,
     },
