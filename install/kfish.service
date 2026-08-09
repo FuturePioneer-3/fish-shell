@@ -6,7 +6,7 @@ Before=multi-user.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/insmod /lib/modules/$(/usr/bin/uname -r)/kfish.ko
+ExecStart=/usr/bin/insmod /usr/lib/modules/%v/kfish/kfish.ko
 ExecStartPost=/usr/bin/chmod 666 /dev/kfish
 ExecStop=/usr/bin/rmmod kfish
 

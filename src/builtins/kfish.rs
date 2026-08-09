@@ -1,415 +1,609 @@
-//! kfish builtin - 内核级shell命令
-//!
-//! 与kfish内核模块配合，提供:
-//!   kfish load         加载内核模块
-//!   kfish status       查看模块状态
-//!   kfish kill <pid>   暴力kill（回收四级页表）
-//!   kfish lookup <pid> <va> 页表查找
-//!   kfish walk <pid> <depth> <va> 页表遍历
-//!   kfish take         夺取pid 0
-//!   kfish asm <pid> <hex>     汇编注入
-
+//! kfish exclusive builtins: kill / vimacpi / asm / reinit / peek.
+//! These talk to the kfish kernel module via /dev/kfish ioctls.
 use super::prelude::*;
-use std::os::unix::io::AsRawFd;
+use fish_widestring::{str2wcstring, wcs2bytes, wcs2osstring};
+use std::ffi::{CStr, c_void};
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
 
-/// kfish ioctl 命令编号（与内核模块 kfish.h 对应）
-/// 这些值是 _IOWR/_IOR 宏的完整编码结果（含dir/size位）
-const KFISH_CMD_GET_VERSION: u64 = 0x40204b01; // _IOR('K',1,char[32])
-const KFISH_CMD_KILL: u64 = 0xc0184b02; // _IOWR('K',2,struct kfish_kill_req)
-const KFISH_CMD_LOOKUP: u64 = 0xc0204b04; // _IOWR('K',4,struct kfish_pt_req)
-const KFISH_CMD_WALK: u64 = 0xd0184b05; // _IOWR('K',5,struct kfish_pt_walk_req)
-const KFISH_CMD_TAKE: u64 = 0xc0204b06; // _IOWR('K',6,struct kfish_take_req)
-const KFISH_CMD_ASM: u64 = 0xc1604b07; // _IOWR('K',7,struct kfish_asm_req)
+// ioctl command words, must match kfish-kmod/kfish.c
+const KF_IO_KILL: u32 = 0x40084b01; // _IOW('K',1,struct kf_kill_req{pid,level})
+const KF_IO_ASM: u32 = 0x40104b02; // _IOW('K',2,struct kf_asm_req{size,code})
+const KF_IO_REINIT: u32 = 0x40044b03; // _IOW('K',3,struct kf_reinit_req{mode})
+const KF_IO_PEEK: u32 = 0xc0204b04; // _IOWR('K',4,struct kf_peek_req)
+const KF_IO_ACPI: u32 = 0x40084b05; // _IOW('K',5,struct kf_acpi_req{port,value})
 
-const KFISH_DEV: &wstr = L!("/dev/kfish");
-const KFISH_DEV_STR: &str = "/dev/kfish";
+const KF_MAX_CODE: usize = 4096;
+const KF_ACPI_RESET: u32 = 0xFFFF_FFFF;
 
-/// 与内核模块的ioctl请求结构（与kfish.h的struct对应）
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct KfishKillReq {
-    pid: u32,
-    mode: u32,
-    sig: u32,
-    reclaim_pt: u32,
-    freed_pages: u64,
+struct KfKillReq {
+    pid: i32,
+    level: i32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct KfishPtReq {
-    pid: u32,
-    va: u64,
-    pa: u64,
-    flags: u32,
-    level: u32,
+struct KfAsmReq {
+    size: usize,
+    code: *mut c_void,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct KfishPtWalkReq {
-    pid: u32,
-    depth: u32,
-    va: u64,
-    entries: [u64; 512],
-    nr_entries: u32,
-    present: u32,
+struct KfReinitReq {
+    mode: i32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct KfishTakeReq {
-    target_pid: u32,
-    hook_syscalls: u32,
-    current_pid: u64,
-    init_pid: u64,
-    acquired: u32,
+struct KfPeekReq {
+    pid: i32,
+    _pad: i32,
+    addr: usize,
+    size: usize,
+    buf: *mut u8,
 }
 
-fn open_kfish() -> Result<std::fs::File, WString> {
-    std::fs::File::open(KFISH_DEV_STR)
-        .map_err(|e| format!("无法打开 {}: {}（模块未加载？先运行 kfish load）", KFISH_DEV_STR, e).into())
+#[repr(C)]
+struct KfAcpiReq {
+    port: u32,
+    value: u32,
 }
 
-/// 零初始化一个 ioctl 请求结构
-fn zeroed<T>() -> T {
-    unsafe { std::mem::zeroed() }
+/// Open the kfish kernel interface device.
+/// Returns None if unavailable (module not loaded or not root).
+fn open_kfish() -> Option<std::fs::File> {
+    OpenOptions::new().read(true).write(true).open("/dev/kfish").ok()
 }
 
-fn do_ioctl<T>(fd: &std::fs::File, cmd: u64, arg: &mut T) -> Result<(), WString> {
-    let r = unsafe { libc::ioctl(fd.as_raw_fd(), cmd as libc::c_ulong, arg as *mut T) };
-    if r < 0 {
-        return Err(format!("ioctl 0x{:x} 失败: {}", cmd, std::io::Error::last_os_error()).into());
-    }
-    Ok(())
-}
-
-fn builtin_kfish_load(streams: &mut IoStreams) -> BuiltinResult {
-    // 尝试加载内核模块
-    let out = std::process::Command::new("insmod")
-        .arg("/lib/modules/kfish.ko")
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            streams.out.appendln("kfish: 内核模块已加载");
-            Ok(SUCCESS)
-        }
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            if err.contains("already") || err.contains("File exists") {
-                streams.out.appendln("kfish: 模块已加载");
-                Ok(SUCCESS)
-            } else {
-                streams.err.appendln(&format!("kfish: 加载失败: {}", err.trim()));
-                Ok(SUCCESS)
-            }
-        }
-        Err(e) => {
-            streams.err.appendln(&format!("kfish: 无法执行 insmod: {}", e));
-            Ok(SUCCESS)
-        }
-    }
-}
-
-fn builtin_kfish_status(streams: &mut IoStreams) -> BuiltinResult {
-    if let Ok(content) = std::fs::read_to_string("/proc/kfish/status") {
-        streams.out.appendln(&content);
-        Ok(SUCCESS)
+fn do_ioctl<T: KfReq>(fd: &std::fs::File, cmd: u32, arg: &mut T) -> Result<i64, i32> {
+    let ret = unsafe { libc::ioctl(fd.as_raw_fd(), cmd as libc::c_ulong, arg.as_mut_ptr()) };
+    if ret < 0 {
+        Err(ret)
     } else {
-        streams.err.appendln("kfish: 模块未加载（运行 kfish load）");
-        Ok(SUCCESS)
+        Ok(ret as i64)
     }
 }
 
-fn builtin_kfish_kill(streams: &mut IoStreams, args: &[&wstr], brutal: bool) -> BuiltinResult {
-    if args.is_empty() {
-        streams.err.appendln("kfish kill: 需要进程ID");
-        return Ok(SUCCESS);
-    }
-    let pid = match fish_wcstol(args[0]) {
-        Ok(p) => p as u32,
-        Err(_) => {
-            streams.err.appendln("kfish kill: 无效的进程ID");
-            return Ok(SUCCESS);
-        }
-    };
+trait KfReq {
+    fn as_mut_ptr(&mut self) -> *mut c_void;
+}
 
-    let fd = match open_kfish() {
-        Ok(f) => f,
-        Err(e) => {
-            streams.err.appendln(&e);
-            return Ok(SUCCESS);
-        }
-    };
-
-    let mut req = KfishKillReq {
-        pid,
-        mode: if brutal { 1 } else { 0 }, // KFISH_KILL_BRUTAL=1
-        sig: 9,                            // SIGKILL
-        reclaim_pt: if brutal { 1 } else { 0 },
-        freed_pages: 0,
-    };
-
-    match do_ioctl(&fd, KFISH_CMD_KILL, &mut req) {
-        Ok(()) => {
-            if brutal {
-                streams.out.appendln(&format!(
-                    "kfish: 进程 {} 已暴力回收 {} 页，四级页表已清空",
-                    pid, req.freed_pages
-                ));
-            } else {
-                streams.out.appendln(&format!("kfish: SIGKILL 已发送到进程 {}", pid));
+macro_rules! impl_kf_req {
+    ($t:ty) => {
+        impl KfReq for $t {
+            fn as_mut_ptr(&mut self) -> *mut c_void {
+                self as *mut $t as *mut c_void
             }
-            Ok(SUCCESS)
         }
-        Err(e) => {
-            streams.err.appendln(&e);
-            Ok(SUCCESS)
-        }
+    };
+}
+
+impl_kf_req!(KfKillReq);
+impl_kf_req!(KfAsmReq);
+impl_kf_req!(KfReinitReq);
+impl_kf_req!(KfPeekReq);
+impl_kf_req!(KfAcpiReq);
+
+/// Parse a base-10 or 0x-prefixed hex integer from a wstr.
+fn parse_uint(s: &wstr) -> Option<u64> {
+    let bytes = wcs2bytes(s);
+    if s.len() >= 2 && s.char_at(0) == '0' && (s.char_at(1) == 'x' || s.char_at(1) == 'X') {
+        u64::from_str_radix(&String::from_utf8_lossy(&bytes[2..]), 16).ok()
+    } else {
+        u64::from_str_radix(&String::from_utf8_lossy(&bytes), 10).ok()
     }
 }
 
-fn builtin_kfish_lookup(streams: &mut IoStreams, args: &[&wstr]) -> BuiltinResult {
-    if args.len() < 2 {
-        streams.err.appendln("kfish lookup: 需要 <pid> <虚拟地址>");
-        return Ok(SUCCESS);
-    }
-    let pid = match fish_wcstol(args[0]) {
-        Ok(p) => p as u32,
-        Err(_) => return Ok(SUCCESS),
-    };
-    let va = match fish_wcstoul(args[1]) {
-        Ok(v) => v,
-        Err(_) => return Ok(SUCCESS),
-    };
-
-    let fd = match open_kfish() {
-        Ok(f) => f,
-        Err(e) => {
-            streams.err.appendln(&e);
-            return Ok(SUCCESS);
-        }
-    };
-
-    let mut req = KfishPtReq {
-        pid,
-        va,
-        ..zeroed()
-    };
-
-    match do_ioctl(&fd, KFISH_CMD_LOOKUP, &mut req) {
-        Ok(()) => {
-            streams.out.appendln(&format!(
-                "pid={} va=0x{:x} -> 物理地址 0x{:x} (L{}) flags=0x{:x}",
-                pid, va, req.pa, req.level, req.flags
-            ));
-            Ok(SUCCESS)
-        }
-        Err(e) => {
-            streams.err.appendln(&e);
-            Ok(SUCCESS)
-        }
-    }
+fn parse_pid(s: &wstr) -> Option<i32> {
+    fish_wcstoi(s).ok()
 }
 
-fn builtin_kfish_walk(streams: &mut IoStreams, args: &[&wstr]) -> BuiltinResult {
-    if args.len() < 3 {
-        streams.err.appendln("kfish walk: 需要 <pid> <层级> <虚拟地址>");
-        return Ok(SUCCESS);
-    }
-    let pid = match fish_wcstol(args[0]) {
-        Ok(p) => p as u32,
-        Err(_) => return Ok(SUCCESS),
-    };
-    let depth = match fish_wcstol(args[1]) {
-        Ok(d) => d as u32,
-        Err(_) => return Ok(SUCCESS),
-    };
-    let va = match fish_wcstoul(args[2]) {
-        Ok(v) => v,
-        Err(_) => return Ok(SUCCESS),
-    };
+fn no_module(cmd: &wstr) -> BuiltinResult {
+    eprintf!(
+        "%s: kfish kernel module unavailable (is kfish.ko loaded? are you root?)\n",
+        cmd
+    );
+    Err(STATUS_CMD_ERROR)
+}
 
-    let fd = match open_kfish() {
-        Ok(f) => f,
-        Err(e) => {
-            streams.err.appendln(&e);
-            return Ok(SUCCESS);
-        }
-    };
+/// kfish kill: by default brutally reclaims page tables so the target
+/// process silently segfaults. -s/--signal falls back to a normal signal.
+pub fn kill(
+    parser: &mut Parser,
+    streams: &mut IoStreams,
+    argv: &mut [&wstr],
+) -> BuiltinResult {
+    let cmd = argv[0];
+    let argc = argv.len();
 
-    let mut req = KfishPtWalkReq {
-        pid,
-        depth,
-        va,
-        ..zeroed()
-    };
+    let shortopts: &wstr = L!("hls:b");
+    let longopts: &[WOption] = &[
+        wopt(L!("help"), NoArgument, 'h'),
+        wopt(L!("list"), NoArgument, 'l'),
+        wopt(L!("signal"), RequiredArgument, 's'),
+        wopt(L!("brutal"), OptionalArgument, 'b'),
+        wopt(L!("level"), RequiredArgument, 'b'),
+    ];
 
-    match do_ioctl(&fd, KFISH_CMD_WALK, &mut req) {
-        Ok(()) => {
-            streams.out.appendln(&format!(
-                "层级L{}: {}/{} 个entry存在",
-                depth, req.present, req.nr_entries
-            ));
-            for (i, e) in req.entries.iter().enumerate().take(16) {
-                if *e != 0 {
-                    streams
-                        .out
-                        .appendln(&format!("  [{}] 0x{:016x}", i, e));
-                }
+    let mut signal: Option<i32> = None;
+    let mut list = false;
+    let mut brutal_level: i32 = 1;
+
+    let mut w = WGetopter::new(shortopts, longopts, argv);
+    while let Some(c) = w.next_opt() {
+        match c {
+            'h' => {
+                streams.out.appendln(
+                    L!("usage: kill [--brutal [LEVEL]] [--signal SIG] [--level N] PID..."),
+                );
+                streams.out.appendln(
+                    L!("brutal kill reclaims the target's page tables (default level 1),\n\
+                        leaving the process to silently die with SIGSEGV.\n\
+                        level 0: clear PTEs, 1: zero PTE pages, 2: drop PMD entries,\n\
+                        3: drop PUD/P4D entries."),
+                );
+                return Ok(SUCCESS);
             }
-            Ok(SUCCESS)
-        }
-        Err(e) => {
-            streams.err.appendln(&e);
-            Ok(SUCCESS)
-        }
-    }
-}
-
-fn builtin_kfish_take(streams: &mut IoStreams) -> BuiltinResult {
-    let fd = match open_kfish() {
-        Ok(f) => f,
-        Err(e) => {
-            streams.err.appendln(&e);
-            return Ok(SUCCESS);
-        }
-    };
-
-    let mut req = KfishTakeReq {
-        ..zeroed()
-    };
-
-    match do_ioctl(&fd, KFISH_CMD_TAKE, &mut req) {
-        Ok(()) if req.acquired != 0 => {
-            streams.out.appendln(&format!(
-                "kfish: 已夺取控制权！当前pid={}，挂载到init({})下，权限root",
-                req.current_pid, req.init_pid
-            ));
-            Ok(SUCCESS)
-        }
-        Ok(()) => {
-            streams.err.appendln("kfish take: 夺取失败");
-            Ok(SUCCESS)
-        }
-        Err(e) => {
-            streams.err.appendln(&e);
-            Ok(SUCCESS)
-        }
-    }
-}
-
-fn builtin_kfish_asm(streams: &mut IoStreams, args: &[&wstr]) -> BuiltinResult {
-    if args.len() < 2 {
-        streams.err.appendln("kfish asm: 需要 <pid> <十六进制机器码>");
-        return Ok(SUCCESS);
-    }
-    let pid = match fish_wcstol(args[0]) {
-        Ok(p) => p as u32,
-        Err(_) => return Ok(SUCCESS),
-    };
-    let hexcode = args[1].to_string();
-    if hexcode.len() % 2 != 0 {
-        streams.err.appendln("kfish asm: 十六进制长度必须为偶数");
-        return Ok(SUCCESS);
-    }
-
-    let fd = match open_kfish() {
-        Ok(f) => f,
-        Err(e) => {
-            streams.err.appendln(&e);
-            return Ok(SUCCESS);
-        }
-    };
-
-    // 准备汇编注入请求（复用内核结构，仅解析hex）
-    #[repr(C)]
-    struct KfishAsmReq {
-        pid: u32,
-        asm_addr: u64,
-        code_len: u64,
-        code: [u8; 256],
-        saved_ctx: [u32; 16],
-        restored: u32,
-    }
-
-    let mut req: KfishAsmReq = zeroed();
-    req.pid = pid;
-    let bytes = hexcode.as_bytes();
-    for (i, chunk) in bytes.chunks(2).enumerate() {
-        if i >= 256 {
-            streams.err.appendln("kfish asm: 代码过长");
-            return Ok(SUCCESS);
-        }
-        let hi = (chunk[0] as char).to_digit(16).unwrap_or(0) as u8;
-        let lo = (chunk[1] as char).to_digit(16).unwrap_or(0) as u8;
-        req.code[i] = (hi << 4) | lo;
-    }
-    req.code_len = (hexcode.len() / 2) as u64;
-
-    match do_ioctl(&fd, KFISH_CMD_ASM, &mut req) {
-        Ok(()) => {
-            streams.out.appendln(&format!(
-                "kfish asm: {} 字节注入 pid={} @ 0x{:x}",
-                req.code_len, pid, req.asm_addr
-            ));
-            Ok(SUCCESS)
-        }
-        Err(e) => {
-            streams.err.appendln(&e);
-            Ok(SUCCESS)
-        }
-    }
-}
-
-/// kfish builtin 主入口
-pub fn kfish(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> BuiltinResult {
-    let cmd = args[0];
-    let rest_args = &args[1..];
-
-    // 手动解析（不依赖WGetopter，避免选项解析冲突）
-    if rest_args.is_empty() {
-        builtin_print_help(parser, streams, cmd);
-        return Ok(SUCCESS);
-    }
-
-    let sub = rest_args[0];
-    let rest = &rest_args[1..];
-
-    if sub == L!("-h") || sub == L!("--help") {
-        builtin_print_help(parser, streams, cmd);
-        return Ok(SUCCESS);
-    }
-
-    if sub == L!("load") {
-        builtin_kfish_load(streams)
-    } else if sub == L!("status") {
-        builtin_kfish_status(streams)
-    } else if sub == L!("kill") {
-        // 支持 --brutal 参数
-        let (brutal, pids): (bool, Vec<&wstr>) = rest.iter().fold(
-            (false, Vec::new()),
-            |(b, mut v), a| {
-                if *a == L!("--brutal") || *a == L!("-b") {
-                    (true, v)
+            'l' => list = true,
+            's' => {
+                let arg = w.woptarg.unwrap();
+                signal = Some(match arg {
+                    x if x == "TERM" || x == "term" => libc::SIGTERM,
+                    x if x == "KILL" || x == "kill" => libc::SIGKILL,
+                    x if x == "INT" || x == "int" => libc::SIGINT,
+                    x if x == "HUP" || x == "hup" => libc::SIGHUP,
+                    x if x == "SEGV" || x == "segv" => libc::SIGSEGV,
+                    x if x == "STOP" || x == "stop" => libc::SIGSTOP,
+                    x if x == "CONT" || x == "cont" => libc::SIGCONT,
+                    x if x == "USR1" || x == "usr1" => libc::SIGUSR1,
+                    x if x == "USR2" || x == "usr2" => libc::SIGUSR2,
+                    x if x == "QUIT" || x == "quit" => libc::SIGQUIT,
+                    _ => match parse_uint(arg) {
+                        Some(v) if v <= 64 => v as i32,
+                        _ => {
+                            eprintf!(
+                                "%s: unknown signal (use a number or TERM/KILL/INT/...)\n",
+                                cmd
+                            );
+                            return Err(STATUS_CMD_ERROR);
+                        }
+                    },
+                });
+            }
+            'b' => {
+                if let Some(arg) = w.woptarg {
+                    match parse_uint(arg) {
+                        Some(v) if v <= 3 => brutal_level = v as i32,
+                        _ => {
+                            eprintf!("%s: level must be 0..3\n", cmd);
+                            return Err(STATUS_CMD_ERROR);
+                        }
+                    }
                 } else {
-                    v.push(*a);
-                    (b, v)
+                    brutal_level = 1;
                 }
-            },
-        );
-        builtin_kfish_kill(streams, &pids, brutal)
-    } else if sub == L!("lookup") {
-        builtin_kfish_lookup(streams, rest)
-    } else if sub == L!("walk") {
-        builtin_kfish_walk(streams, rest)
-    } else if sub == L!("take") {
-        builtin_kfish_take(streams)
-    } else if sub == L!("asm") {
-        builtin_kfish_asm(streams, rest)
+            }
+            ':' => {
+                builtin_missing_argument(parser, streams, cmd, None, argv[w.wopt_index - 1], false);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            '?' => {
+                builtin_unknown_option(parser, streams, cmd, argv[w.wopt_index - 1], false);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            _ => panic!("unexpected retval from WGetopter"),
+        }
+    }
+
+    if list {
+        streams.out.appendln("TERM KILL INT HUP SEGV STOP CONT USR1 USR2 QUIT");
+        return Ok(SUCCESS);
+    }
+
+    let optind = w.wopt_index;
+    if optind == argc {
+        eprintf!("%s: no pid given\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    }
+
+    let use_brutal = signal.is_none();
+    let mut failed = false;
+    for arg in argv.iter().skip(optind) {
+        let Some(pid) = parse_pid(arg) else {
+            eprintf!("%s: invalid pid '%s'\n", cmd, arg);
+            failed = true;
+            continue;
+        };
+
+        if use_brutal {
+            let Some(fd) = open_kfish() else {
+                return no_module(cmd);
+            };
+            let mut req = KfKillReq { pid, level: brutal_level };
+            match do_ioctl(&fd, KF_IO_KILL, &mut req) {
+                Ok(_) => {
+                    eprintf!(
+                        "kill: pid %d: page tables reclaimed (level %d)\n",
+                        pid, brutal_level
+                    );
+                }
+                Err(e) => {
+                    eprintf!("kill: pid %d: ioctl failed (%s)\n", pid, errno_str(e));
+                    failed = true;
+                }
+            }
+        } else {
+            let sig = signal.unwrap();
+            let ret = unsafe { libc::kill(pid, sig) };
+            if ret != 0 {
+                let e = std::io::Error::last_os_error();
+                eprintf!("kill: pid %d: %s\n", pid, e.to_string());
+                failed = true;
+            }
+        }
+    }
+
+    if failed {
+        Err(STATUS_CMD_ERROR)
     } else {
-        streams.err.appendln(&format!("kfish: 未知子命令 '{}'", sub));
-        streams.err.appendln("可用: load status kill lookup walk take asm");
         Ok(SUCCESS)
+    }
+}
+
+fn errno_str(e: i32) -> WString {
+    let s = unsafe { CStr::from_ptr(libc::strerror(-e)) }.to_string_lossy();
+    str2wcstring(s.as_ref())
+}
+
+/// vimacpi: write to an ACPI port; `vimacpi reset` force-resets the machine.
+pub fn vimacpi(
+    parser: &mut Parser,
+    streams: &mut IoStreams,
+    argv: &mut [&wstr],
+) -> BuiltinResult {
+    let cmd = argv[0];
+    let argc = argv.len();
+
+    let shortopts: &wstr = L!("h");
+    let longopts: &[WOption] = &[wopt(L!("help"), NoArgument, 'h')];
+
+    let mut w = WGetopter::new(shortopts, longopts, argv);
+    while let Some(c) = w.next_opt() {
+        match c {
+            'h' => {
+                streams.out.appendln(L!("usage: vimacpi PORT VALUE"));
+                streams.out.appendln(L!("       vimacpi reset   (forced ACPI reset via 0xCF9)"));
+                return Ok(SUCCESS);
+            }
+            '?' => {
+                builtin_unknown_option(parser, streams, cmd, argv[w.wopt_index - 1], false);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            _ => panic!("unexpected retval from WGetopter"),
+        }
+    }
+
+    if w.wopt_index == argc {
+        eprintf!("%s: usage: vimacpi PORT VALUE | vimacpi reset\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    }
+    let optind = w.wopt_index;
+
+    let Some(fd) = open_kfish() else {
+        return no_module(cmd);
+    };
+
+    let args: Vec<&wstr> = argv[optind..].to_vec();
+    let mut req = KfAcpiReq { port: 0, value: 0 };
+    if args[0] == "reset" {
+        req.port = 0;
+        req.value = KF_ACPI_RESET;
+        eprintf!(
+            "vimacpi: WARNING: forcing ACPI reset (0xCF9) - the machine will reboot!\n"
+        );
+    } else if args.len() >= 2 {
+        let port = parse_uint(args[0]);
+        let value = parse_uint(args[1]);
+        match (port, value) {
+            (Some(p), Some(v)) => {
+                req.port = p as u32;
+                req.value = v as u32;
+            }
+            _ => {
+                eprintf!("%s: invalid port/value\n", cmd);
+                return Err(STATUS_CMD_ERROR);
+            }
+        }
+    } else {
+        eprintf!("%s: usage: vimacpi PORT VALUE | vimacpi reset\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    }
+
+    match do_ioctl(&fd, KF_IO_ACPI, &mut req) {
+        Ok(_) => {
+            streams
+                .out
+                .appendln(&sprintf!("acpi: wrote 0x%x to port 0x%x", req.value, req.port));
+            Ok(SUCCESS)
+        }
+        Err(e) => {
+            eprintf!("%s: ioctl failed (%s)\n", cmd, errno_str(e));
+            Err(STATUS_CMD_ERROR)
+        }
+    }
+}
+
+/// asm: implant raw x86_64 assembly into the kernel and execute it
+/// in a kernel thread. Hex bytes, e.g. `asm 31 c0 c3` (xor eax,eax; ret).
+pub fn asm(
+    parser: &mut Parser,
+    streams: &mut IoStreams,
+    argv: &mut [&wstr],
+) -> BuiltinResult {
+    let cmd = argv[0];
+
+    let shortopts: &wstr = L!("hf:q");
+    let longopts: &[WOption] = &[
+        wopt(L!("help"), NoArgument, 'h'),
+        wopt(L!("file"), RequiredArgument, 'f'),
+        wopt(L!("quiet"), NoArgument, 'q'),
+    ];
+
+    let mut file: Option<&wstr> = None;
+    let mut quiet = false;
+
+    let mut w = WGetopter::new(shortopts, longopts, argv);
+    while let Some(c) = w.next_opt() {
+        match c {
+            'h' => {
+                streams.out.appendln(L!("usage: asm HEXBYTES... | asm -f FILE"));
+                streams.out.appendln(
+                    L!("implants raw x86_64 machine code into the kernel and runs it\n\
+                        in a kernel thread. wrong code will panic the kernel!"),
+                );
+                return Ok(SUCCESS);
+            }
+            'f' => file = w.woptarg,
+            'q' => quiet = true,
+            ':' => {
+                builtin_missing_argument(parser, streams, cmd, None, argv[w.wopt_index - 1], false);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            '?' => {
+                builtin_unknown_option(parser, streams, cmd, argv[w.wopt_index - 1], false);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            _ => panic!("unexpected retval from WGetopter"),
+        }
+    }
+
+    // collect hex bytes from file or args
+    let optind = w.wopt_index;
+    let mut bytes: Vec<u8> = Vec::new();
+    if let Some(f) = file {
+        let path = wcs2osstring(f);
+        let s = std::fs::read_to_string(&path).unwrap_or_default();
+        parse_hex(&s, &mut bytes);
+    } else {
+        for arg in argv.iter().skip(optind) {
+            parse_hex_str(arg, &mut bytes);
+        }
+    }
+
+    if bytes.is_empty() {
+        eprintf!("%s: no code given (usage: asm HEXBYTES...)\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    }
+    if bytes.len() > KF_MAX_CODE {
+        eprintf!("%s: code too large (max 4096 bytes)\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    }
+
+    let Some(fd) = open_kfish() else {
+        return no_module(cmd);
+    };
+
+    let mut code: Vec<u8> = bytes;
+    let mut req = KfAsmReq {
+        size: code.len(),
+        code: code.as_mut_ptr() as *mut c_void,
+    };
+
+    match do_ioctl(&fd, KF_IO_ASM, &mut req) {
+        Ok(_) => {
+            if !quiet {
+                eprintf!("asm: %d bytes implanted into the kernel\n", code.len());
+            }
+            Ok(SUCCESS)
+        }
+        Err(e) => {
+            eprintf!("%s: ioctl failed (%s)\n", cmd, errno_str(e));
+            Err(STATUS_CMD_ERROR)
+        }
+    }
+}
+
+fn parse_hex_str(s: &wstr, out: &mut Vec<u8>) {
+    parse_hex(&String::from_utf8_lossy(&wcs2bytes(s)), out);
+}
+
+fn parse_hex(s: &str, out: &mut Vec<u8>) {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact.trim_start_matches("0x").trim_start_matches("0X");
+    let mut i = 0;
+    while i + 1 < compact.len() {
+        if let Ok(v) = u8::from_str_radix(&compact[i..i + 2], 16) {
+            out.push(v);
+        }
+        i += 2;
+    }
+    if i < compact.len() {
+        if let Ok(v) = u8::from_str_radix(&compact[i..], 16) {
+            out.push(v);
+        }
+    }
+}
+
+/// reinit: restart init (pid 1). default sends SIGTERM (systemd shuts down /
+/// reboots); -k sends SIGKILL which panics the kernel.
+pub fn reinit(
+    parser: &mut Parser,
+    streams: &mut IoStreams,
+    argv: &mut [&wstr],
+) -> BuiltinResult {
+    let cmd = argv[0];
+    let argc = argv.len();
+
+    let shortopts: &wstr = L!("hk");
+    let longopts: &[WOption] = &[
+        wopt(L!("help"), NoArgument, 'h'),
+        wopt(L!("kill"), NoArgument, 'k'),
+    ];
+
+    let mut mode = 0;
+    let mut w = WGetopter::new(shortopts, longopts, argv);
+    while let Some(c) = w.next_opt() {
+        match c {
+            'h' => {
+                streams.out.appendln(L!("usage: reinit [-k|--kill]"));
+                streams.out.appendln(
+                    L!("restarts init (pid 1). default: SIGTERM (systemd shutdown/reboot).\n\
+                        -k: SIGKILL, panics the kernel. This will NOT be kind."),
+                );
+                return Ok(SUCCESS);
+            }
+            'k' => mode = 1,
+            '?' => {
+                builtin_unknown_option(parser, streams, cmd, argv[w.wopt_index - 1], false);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            _ => panic!("unexpected retval from WGetopter"),
+        }
+    }
+    if w.wopt_index != argc {
+        eprintf!("%s: reinit takes no arguments\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    }
+
+    let Some(fd) = open_kfish() else {
+        return no_module(cmd);
+    };
+
+    if mode == 1 {
+        eprintf!("reinit: WARNING: SIGKILL to init will panic the kernel!\n");
+    } else {
+        eprintf!("reinit: WARNING: restarting init - the system will go down!\n");
+    }
+
+    let mut req = KfReinitReq { mode };
+    match do_ioctl(&fd, KF_IO_REINIT, &mut req) {
+        Ok(_) => Ok(SUCCESS),
+        Err(e) => {
+            eprintf!("%s: ioctl failed (%s)\n", cmd, errno_str(e));
+            Err(STATUS_CMD_ERROR)
+        }
+    }
+}
+
+/// peek: read another process' memory (root required, via the kernel module).
+pub fn peek(
+    parser: &mut Parser,
+    streams: &mut IoStreams,
+    argv: &mut [&wstr],
+) -> BuiltinResult {
+    let cmd = argv[0];
+
+    let shortopts: &wstr = L!("h");
+    let longopts: &[WOption] = &[wopt(L!("help"), NoArgument, 'h')];
+
+    let mut w = WGetopter::new(shortopts, longopts, argv);
+    while let Some(c) = w.next_opt() {
+        match c {
+            'h' => {
+                streams.out.appendln(L!("usage: peek PID ADDR [LEN]"));
+                streams.out.appendln(
+                    L!("reads LEN bytes (default 64, max 4096) of process PID's memory\n\
+                        starting at virtual address ADDR and hexdumps them."),
+                );
+                return Ok(SUCCESS);
+            }
+            '?' => {
+                builtin_unknown_option(parser, streams, cmd, argv[w.wopt_index - 1], false);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            _ => panic!("unexpected retval from WGetopter"),
+        }
+    }
+
+    let optind = w.wopt_index;
+    let args: Vec<&wstr> = argv[optind..].to_vec();
+    if args.len() < 2 {
+        eprintf!("%s: usage: peek PID ADDR [LEN]\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    }
+
+    let Some(pid) = parse_pid(args[0]) else {
+        eprintf!("%s: invalid pid\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    };
+    let Some(addr) = parse_uint(args[1]) else {
+        eprintf!("%s: invalid address\n", cmd);
+        return Err(STATUS_CMD_ERROR);
+    };
+    let len = if args.len() >= 3 {
+        match parse_uint(args[2]) {
+            Some(v) if (1..=KF_MAX_CODE as u64).contains(&v) => v as usize,
+            _ => {
+                eprintf!("%s: invalid length (1..4096)\n", cmd);
+                return Err(STATUS_CMD_ERROR);
+            }
+        }
+    } else {
+        64
+    };
+
+    let Some(fd) = open_kfish() else {
+        return no_module(cmd);
+    };
+
+    let mut buf = vec![0u8; len];
+    let mut req = KfPeekReq {
+        pid,
+        _pad: 0,
+        addr: addr as usize,
+        size: len,
+        buf: buf.as_mut_ptr(),
+    };
+
+    match do_ioctl(&fd, KF_IO_PEEK, &mut req) {
+        Ok(n) => {
+            let n = n as usize;
+            streams
+                .out
+                .appendln(&sprintf!("peek: pid %d @ 0x%x (%d bytes)", pid, addr, n));
+            for i in (0..n).step_by(16) {
+                let mut line = sprintf!("%08x  ", (addr as usize) + i);
+                let mut ascii = WString::new();
+                for j in 0..16 {
+                    if i + j < n {
+                        let b = buf[i + j];
+                        line.push_utfstr(&sprintf!("%02x ", b));
+                        if (32..127).contains(&b) {
+                            ascii.push(b as char);
+                        } else {
+                            ascii.push('.');
+                        }
+                    } else {
+                        line.push_utfstr(L!("   "));
+                    }
+                }
+                line.push_utfstr(&ascii);
+                streams.out.appendln(&line);
+            }
+            Ok(SUCCESS)
+        }
+        Err(e) => {
+            eprintf!("%s: ioctl failed (%s)\n", cmd, errno_str(e));
+            Err(STATUS_CMD_ERROR)
+        }
     }
 }

@@ -109,7 +109,7 @@ name = "fish"
 version = "4.8.1"
 edition.workspace = true
 rust-version.workspace = true
-default-run = "fish"
+default-run = "kfish"
 license.workspace = true
 homepage = "https://fishshell.com"
 readme = "README.rst"
@@ -185,7 +185,7 @@ crate-type = ["rlib"]
 path = "src/lib.rs"
 
 [[bin]]
-name = "fish"
+name = "kfish"
 path = "src/bin/fish.rs"
 
 [[bin]]

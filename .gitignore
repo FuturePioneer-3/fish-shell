@@ -12,3 +12,9 @@ kernel-module/.*.mod.cmd
 
 # Rust build artifacts
 /target
+kernel-module/.*.cmd
+kernel-module/.*.modules.order.cmd
+kernel-module/.*.Module.symvers.cmd
+kernel-module/.*.ko.cmd
+kernel-module/.*.mod.cmd
+kernel-module/.*.o.cmd

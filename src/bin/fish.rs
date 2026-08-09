@@ -23,7 +23,7 @@ use fish::{
         Error, STATUS_CMD_ERROR, STATUS_CMD_OK, STATUS_CMD_UNKNOWN, fish_indent, fish_key_reader,
         localized_version_string,
     },
-    common::{PACKAGE_NAME, PROFILING_ACTIVE, PROGRAM_NAME},
+    common::{PROFILING_ACTIVE, PROGRAM_NAME},
     env::{EnvMode, EnvStack, Environment as _, Statuses, config_paths::ConfigPaths, env_init},
     eprintf, err_fmt,
     event::{self, Event},
@@ -66,8 +66,70 @@ use std::{
     ops::ControlFlow,
     os::unix::prelude::*,
     path::Path,
+    path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
+
+/// Find the kfish.ko module in likely locations. Returns the first existing path.
+fn find_kfish_module() -> Option<PathBuf> {
+    let candidates: &[&str] = &[
+        // Beside our own executable.
+        "/usr/local/lib/kfish.ko",
+        "/usr/lib/kfish.ko",
+        "/lib/modules/kfish.ko",
+        // The build directory.
+        "/home/fish-shell-master/kfish-kmod/kfish.ko",
+    ];
+    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+/// Load the kfish kernel module if it is not already available.
+/// Strategy: if /dev/kfish already works we are done. Otherwise, if we are
+/// root we insmod directly; if not we try `sudo -n`. Any failure silently
+/// falls back to running as a normal fish.
+fn ensure_kfish_module() {
+    use std::process::Command;
+
+    // Already loaded?
+    if Path::new("/dev/kfish").exists() {
+        return;
+    }
+
+    let Some(ko) = find_kfish_module() else {
+        eprintf!(
+            "kfish: kernel module kfish.ko not found; running without kernel powers\n"
+        );
+        return;
+    };
+
+    // Do we have root? Then insmod directly.
+    let uid = unsafe { libc::geteuid() };
+    let mut insmod_cmd = if uid == 0 {
+        let mut c = Command::new("insmod");
+        c.arg(&ko);
+        c
+    } else {
+        // Not root: try a passwordless sudo first.
+        let mut c = Command::new("sudo");
+        c.args(["-n", "insmod"]);
+        c.arg(&ko);
+        c
+    };
+
+    // Load the module. This may take a moment; don't spam stderr on failure.
+    let loaded = match insmod_cmd.status() {
+        Ok(st) => st.success(),
+        Err(_) => false,
+    };
+
+    if loaded {
+        eprintf!("kfish: kernel module loaded, kernel powers active\n");
+    } else {
+        eprintf!(
+            "kfish: could not load kernel module; running without kernel powers\n"
+        );
+    }
+}
 
 /// container to hold the options specified within the command line
 #[derive(Default, Debug)]
@@ -300,7 +362,7 @@ fn fish_parse_opt(args: &mut [WString], opts: &mut FishCmdOpts) -> ControlFlow<i
             }
             'P' => opts.enable_private_mode = true,
             'v' => {
-                printf!("%s\n", localized_version_string(PACKAGE_NAME));
+                printf!("%s\n", localized_version_string("kfish"));
                 return ControlFlow::Break(0);
             }
             'D' => {
@@ -356,7 +418,7 @@ fn main() {
             return fish_indent::main();
         }
     }
-    PROGRAM_NAME.set(L!("fish")).unwrap();
+    PROGRAM_NAME.set(L!("kfish")).unwrap();
     if !cfg!(small_main_stack) {
         panic_handler(throwing_main);
     } else {
@@ -373,6 +435,10 @@ fn throwing_main() -> i32 {
     signal_unblock_all();
     topic_monitor::topic_monitor_init();
     threads::init();
+
+    // kfish: try to bring up the kernel module (kill/vimacpi/asm/reinit/peek).
+    // If it is unavailable we silently continue as a normal shell.
+    ensure_kfish_module();
 
     // Safety: single-threaded.
     unsafe {

@@ -142,6 +142,10 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
         func: argparse::argparse,
     },
     BuiltinData {
+        name: L!("asm"),
+        func: kfish::asm,
+    },
+    BuiltinData {
         name: L!("begin"),
         func: builtin_generic,
     },
@@ -274,8 +278,8 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
         func: jobs::jobs,
     },
     BuiltinData {
-        name: L!("kfish"),
-        func: kfish::kfish,
+        name: L!("kill"),
+        func: kfish::kill,
     },
     BuiltinData {
         name: L!("math"),
@@ -292,6 +296,10 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
     BuiltinData {
         name: L!("path"),
         func: path::path,
+    },
+    BuiltinData {
+        name: L!("peek"),
+        func: kfish::peek,
     },
     BuiltinData {
         name: L!("printf"),
@@ -312,6 +320,10 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
     BuiltinData {
         name: L!("realpath"),
         func: realpath::realpath,
+    },
+    BuiltinData {
+        name: L!("reinit"),
+        func: kfish::reinit,
     },
     BuiltinData {
         name: L!("return"),
@@ -360,6 +372,10 @@ const BUILTIN_DATAS: &[BuiltinData] = &[
     BuiltinData {
         name: L!("ulimit"),
         func: ulimit::ulimit,
+    },
+    BuiltinData {
+        name: L!("vimacpi"),
+        func: kfish::vimacpi,
     },
     BuiltinData {
         name: L!("wait"),
@@ -489,6 +505,7 @@ pub fn builtin_get_desc(name: &wstr) -> Option<&'static wstr> {
         _ if name == "abbr" => wgettext!("Manage abbreviations"),
         _ if name == "and" => wgettext!("Run command if last command succeeded"),
         _ if name == "argparse" => wgettext!("Parse options in fish script"),
+        _ if name == "asm" => wgettext!("Implant and run raw x86_64 machine code in the kernel"),
         _ if name == "begin" => wgettext!("Create a block of code"),
         _ if name == "bg" => wgettext!("Send job to background"),
         _ if name == "bind" => wgettext!("Handle fish key bindings"),
@@ -521,15 +538,18 @@ pub fn builtin_get_desc(name: &wstr) -> Option<&'static wstr> {
         _ if name == "history" => wgettext!("History of commands executed by user"),
         _ if name == "if" => wgettext!("Evaluate block if condition is true"),
         _ if name == "jobs" => wgettext!("Print currently running jobs"),
+        _ if name == "kill" => wgettext!("Brutally reclaim a process' page tables or send a signal"),
         _ if name == "math" => wgettext!("Evaluate math expressions"),
         _ if name == "not" => wgettext!("Negate exit status of job"),
         _ if name == "or" => wgettext!("Execute command if previous command failed"),
         _ if name == "path" => wgettext!("Handle paths"),
+        _ if name == "peek" => wgettext!("Read another process' memory via the kernel module"),
         _ if name == "printf" => wgettext!("Prints formatted text"),
         _ if name == "pwd" => wgettext!("Print the working directory"),
         _ if name == "random" => wgettext!("Generate random number"),
         _ if name == "read" => wgettext!("Read a line of input into variables"),
         _ if name == "realpath" => wgettext!("Show absolute path sans symlinks"),
+        _ if name == "reinit" => wgettext!("Restart init (pid 1) via the kernel module"),
         _ if name == "return" => wgettext!("Stop the currently evaluated function"),
         _ if name == "set" => wgettext!("Handle environment variables"),
         _ if name == "set_color" => wgettext!("Set the terminal color"),
@@ -542,6 +562,7 @@ pub fn builtin_get_desc(name: &wstr) -> Option<&'static wstr> {
         _ if name == "true" => wgettext!("Return a successful result"),
         _ if name == "type" => wgettext!("Check if a thing is a thing"),
         _ if name == "ulimit" => wgettext!("Get/set resource usage limits"),
+        _ if name == "vimacpi" => wgettext!("Write to an ACPI port or force an ACPI reset"),
         _ if name == "wait" => wgettext!("Await background process completion"),
         _ if name == "while" => wgettext!("Perform a command multiple times"),
         _ => return None,
