@@ -1,5 +1,6 @@
 # localization: tier1
-function help --description 'Show help for the fish shell'
+# kfish: 自定义内置帮助，不依赖浏览器/外部 man 页。
+function help --description 'Show help for the kfish shell'
     set -l options h/help
     argparse -n help $options -- $argv
     or return
@@ -9,232 +10,113 @@ function help --description 'Show help for the fish shell'
         return
     end
 
-    set -l fish_help_item $argv[1]
-    if test (count $argv) -gt 1
-        if test $argv[1] = string
-            set fish_help_item (string join -- '-' $argv[1] $argv[2])
-        else
-            echo "help: Expected at most 1 args, got 2" >&2
-            return 1
-        end
+    set -l item $argv[1]
+
+    # 无参数：显示 kfish 总览
+    if not set -q item[1]
+        printf '%s\n' \
+            'kfish - 内核级 shell（基于 fish）' \
+            '' \
+            '使用方法: help <命令>' \
+            '' \
+            '★ 内核级命令（需要 root + 已加载模块 kfish.ko）★' \
+            '  kill <PID>            暴力回收目标进程页表，进程静默段错误' \
+            '  kill -s <SIG> <PID>   普通信号（如 kill -s 9）' \
+            '  vimacpi <PORT> <VAL>  写 ACPI 端口（vimacpi reset 强制复位机器）' \
+            '  asm <HEX...>          向内核植入并执行裸 x86_64 机器码' \
+            '  reinit [-k]           重启 init；-k 直接 SIGKILL 使内核 panic' \
+            '  peek <PID> <ADDR>     跨进程读取目标进程内存并 hexdump' \
+            '' \
+            '★ 常用 fish 命令 ★' \
+            '  cd ls cp mv rm mkdir grep sed awk cat less' \
+            '  echo printf read set functions bind abbr' \
+            '  for while if switch break continue' \
+            '' \
+            '试试: help kill / help asm / help peek'
+        return 0
     end
 
-    # Find a suitable browser for viewing the help pages.
-    # The first thing we try is $fish_help_browser.
-    set -l fish_browser $fish_help_browser
+    # 有参数：按命令显示
+    switch $item
+        case kill
+            printf '%s\n' \
+                'kill - 暴力杀死进程（内核级）' \
+                '' \
+                '用法:' \
+                '  kill <PID>                 默认暴力模式：回收目标页表，进程静默段错误死亡' \
+                '  kill -b [LEVEL] <PID>      指定暴力层级 0..3（默认1）' \
+                '  kill --level N <PID>       同上' \
+                '  kill -s <SIG> <PID>        退回普通信号（TERM/KILL/INT/9 等）' \
+                '  kill -l                    列出支持信号' \
+                '' \
+                '暴力层级:' \
+                '  0: 清空 PTE         1: 清零 PTE 页' \
+                '  2: 丢弃 PMD 项      3: 丢弃 PUD/P4D 项' \
+                '' \
+                '示例:' \
+                '  kill 1234' \
+                '  kill -s 9 1234' \
+                '  kill %job'
 
-    # A list of graphical browsers we know about.
-    set -l graphical_browsers (printf %s "\
-htmlview
-x-www-browser
-firefox
-galeon
-mozilla
-xdg-open
-konqueror
-epiphany
-opera
-netscape
-rekonq
-google-chrome
-chromium-browser
-")
+        case vimacpi
+            printf '%s\n' \
+                'vimacpi - 写 ACPI 端口（内核级）' \
+                '' \
+                '用法:' \
+                '  vimacpi <PORT> <VALUE>   写 8 位值到指定 I/O 端口' \
+                '  vimacpi reset            通过 0xCF9 强制 ACPI 复位（机器立即重启）' \
+                '' \
+                '示例:' \
+                '  vimacpi 0x80 0x2     写调试端口' \
+                '  vimacpi 0x64 0xFE    键盘控制器复位（部分主板）' \
+                '' \
+                '警告: reset 不可逆，直接重启机器！'
 
-    # On mac we may have to write a temporary file that redirects to the desired
-    # help page, since `open` will drop fragments from file URIs (issue #4480).
-    set -l need_trampoline false
+        case asm
+            printf '%s\n' \
+                'asm - 向内核植入并执行机器码（内核级）' \
+                '' \
+                '用法:' \
+                '  asm <HEXBYTES...>     十六进制字节，空格或连续书写' \
+                '  asm -f <FILE>         从二进制文件读取' \
+                '  asm -q <HEX...>       静默模式（不打印确认）' \
+                '' \
+                '示例:' \
+                '  asm c3               # ret，无害，测试通道' \
+                '  asm 31 c0 c3         # xor eax,eax; ret' \
+                '  asm fa               # cli 关中断（慎用）' \
+                '  asm fb               # sti 开中断' \
+                '' \
+                '警告: 在内核线程中执行，错误字节会 panic 内核！'
 
-    if not set -q fish_browser[1]
-        if set -q BROWSER
-            # User has manually set a preferred browser, so we respect that
-            echo $BROWSER | read -at fish_browser
-            if not type -q $fish_browser[1]
-                printf (_ 'help: %s is not a valid command: %s\n') '$fish_browser' "$fish_browser"
-                return 2
-            end
-        else
-            # No browser set up, inferring.
-            # We check a bunch and use the last we find.
+        case reinit
+            printf '%s\n' \
+                'reinit - 重启 init（内核级）' \
+                '' \
+                '用法:' \
+                '  reinit       给 init(pid 1) 发 SIGTERM，systemd 执行关机/重启' \
+                '  reinit -k    给 init 发 SIGKILL，内核直接 panic' \
+                '' \
+                '警告: 这两个操作都会让系统立刻宕机/重启！'
 
-            # Check for a text-based browser.
-            for i in htmlview www-browser links elinks lynx w3m
-                if type -q -f $i
-                    set fish_browser $i
-                    break
-                end
-            end
+        case peek
+            printf '%s\n' \
+                'peek - 跨进程读取内存（内核级）' \
+                '' \
+                '用法:' \
+                '  peek <PID> <ADDR> [LEN]' \
+                '    PID  目标进程' \
+                '    ADDR 虚拟地址（0x 前缀十六进制）' \
+                '    LEN  读取长度，默认 64，最大 4096' \
+                '' \
+                '示例:' \
+                '  peek 1234 0x400000' \
+                '  peek 1234 0x7ffd0000 256' \
+                '' \
+                '输出带 ASCII 列的 hexdump。'
 
-            # If we are in a graphical environment, check if there is a graphical
-            # browser to use instead.
-            set -l is_graphical false
-            if test -n "$DISPLAY" &&
-                    { test -z "$XAUTHORITY" ||
-                            test "$XAUTHORITY" = "$HOME/.Xauthority"
-                    }
-                set is_graphical true
-                for i in $graphical_browsers
-                    if type -q -f $i
-                        set fish_browser $i
-                        break
-                    end
-                end
-            end
-
-            # If we're SSH'd into a desktop installation, don't use a regular browser unless X is being forwarded
-            if not set -q SSH_CLIENT || $is_graphical
-                # We use the macOS open, but not otherwise.
-                # On Debian, there is an open command that's a symlink to openvt.
-                if uname | string match -q Darwin && command -sq open
-                    set fish_browser open
-                    # The open command needs a trampoline because the macOS version can't handle #-fragments.
-                    set need_trampoline true
-                end
-
-                # If the OS appears to be Windows (graphical), try to use cygstart
-                if type -q cygstart
-                    set fish_browser cygstart
-                else if type -q xdg-open
-                    # If xdg-open is available, just use that
-                    set fish_browser xdg-open
-                end
-
-                # Try to find cmd.exe via $PATH or one of the paths that it's often at.
-                #
-                # We use this instead of xdg-open because that's useless without a backend
-                # like wsl-open which we'll check in a minute.
-                if test -f /proc/version
-                    and string match -riq 'Microsoft|WSL|MSYS|MINGW' </proc/version
-                    and set -l cmd (command -s powershell.exe cmd.exe /mnt/c/Windows/System32/cmd.exe)
-                    # Use the first of these.
-                    set fish_browser $cmd[1]
-                end
-
-                if type -q wsl-open
-                    set fish_browser wsl-open
-                end
-            end
-        end
-    else
-        if not type -q $fish_browser[1]
-            printf (_ 'help: %s is not a valid command: %s\n') '$fish_help_browser' "$fish_browser"
-            return 2
-        end
-    end
-
-    # In Cygwin, start the user-specified browser using cygstart,
-    # only if a Windows browser is to be used.
-    if type -q cygstart
-        if test "$fish_browser" != cygstart
-            and set -q fish_browser[1]
-            and not command -sq $fish_browser[1]
-            # Escaped quotes are necessary to work with spaces in the path
-            # when the command is finally eval'd.
-            set fish_browser cygstart $fish_browser
-        else
-            set need_trampoline true
-        end
-    end
-
-    set fish_help_item (string replace -r -- '\b#$' '' $fish_help_item)
-    set -l fish_help_page
-    switch "$fish_help_item"
-        case ''
-            set fish_help_page index.html
-        case (status get-file help_sections | string replace -r "^index(#|\$)" introduction\$1)
-            set fish_help_page (
-                printf %s $fish_help_item |
-                    string replace -r '^introduction(#|$)' 'index$1' |
-                    string replace -r -- '(#|$)' '.html$1'
-            )
-
-        case {cmds/,}"!"
-            set fish_help_page cmds/not.html
-        case {cmds/,}"."
-            set fish_help_page cmds/source.html
-        case {cmds/,}":"
-            set fish_help_page cmds/true.html
-        case {cmds/,}"["
-            set fish_help_page cmds/test.html
-        case {cmds/,}"{"
-            set fish_help_page cmds/begin.html
-        case (__fish_print_commands)
-            set fish_help_page cmds/$fish_help_item.html
-
-        case "*"
-            printf (_ "%s: no fish help topic '%s', try 'man %s'\n") help $fish_help_item $fish_help_item
+        case '*'
+            printf (_ 'help: no fish help topic \'%s\', try \'man %s\'\n') $item $item >&2
             return 1
     end
-
-    # In Crostini Chrome OS Linux, the default browser opens URLs in Chrome running outside the
-    # linux VM. This browser does not have access to the Linux filesystem. This uses Garcon, see e.g.
-    # https://chromium.googlesource.com/chromiumos/platform2/+/master/vm_tools/garcon/#opening-urls
-    # https://source.chromium.org/search?q=garcon-url-handler
-    string match -q '*garcon-url-handler*' $fish_browser[1]
-    and set -l chromeos_linux_garcon
-
-    # Generate the online URL, with one dot in the version string (major.minor)
-    set -l version_string (string match -rg '(\d+\.\d+(?:b\d+)?).*' -- $version)
-    set -l ext_url https://fishshell.com/docs/$version_string/$fish_help_page
-    set -l page_url
-    if set -q __fish_help_dir[1]; and test -f $__fish_help_dir/index.html; and not set -lq chromeos_linux_garcon
-        # Help is installed, use it
-        set page_url file://$__fish_help_dir/$fish_help_page
-
-        # For Windows (Cygwin, msys2 and WSL), we need to convert the base
-        # help dir to a Windows path before converting it to a file URL
-        # but only if a Windows browser is being used
-        if type -q cygpath
-            and string match -qr '(cygstart|\.exe)(\s+|$)' $fish_browser[1]
-            set page_url file://(cygpath -m $__fish_help_dir)/$fish_help_page
-        else if type -q wslpath
-            and string match -qr '\.exe(\s+|$)' $fish_browser[1]
-            set page_url file://(wslpath -w $__fish_help_dir)/$fish_help_page
-        end
-    else
-        set page_url $ext_url
-        # We don't need a trampoline for a remote URL.
-        set need_trampoline false
-    end
-
-    if not set -q fish_browser[1]
-        printf (_ '%s: Could not find a web browser.\n') help >&2
-        printf (_ 'Please try `BROWSER=some_browser help`, `man fish-doc`, or `man fish-tutorial`.\n\n') >&2
-        printf (_ 'Or open %s in your browser of choice.\n') $ext_url >&2
-        return 1
-    end
-
-    if $need_trampoline && string match -rq '#' $page_url
-        # Write a temporary file that will redirect where we want.
-        set -l tmpdir (__fish_mktemp_relative -d fish-help)
-        or return 1
-        set -l tmpname $tmpdir/help.html
-        echo '<meta http-equiv="refresh" content="0;URL=\''$page_url'\'" />' >$tmpname
-        set page_url file://$tmpname
-
-        # For Windows (Cygwin, msys2 and WSL), we need to convert the base help dir to a Windows path
-        # before converting it to a file URL, but only if a Windows browser is being used
-        if type -q cygpath
-            and string match -qr '(cygstart|\.exe)(\s+|$)' $fish_browser[1]
-            set page_url file://(cygpath -m $tmpname)
-        else if type -q wslpath
-            and string match -qr '\.exe(\s+|$)' $fish_browser[1]
-            set page_url file://(wslpath -w $tmpname)
-        end
-    end
-
-    printf (_ 'help: Help is being displayed in %s.\n') $fish_browser[1]
-    # cmd.exe and powershell needs more coaxing.
-    if string match -qr 'powershell\.exe$|cmd\.exe$' -- $fish_browser[1]
-        # The space before the /c is to prevent msys2 from expanding it to a path
-        $fish_browser " /c" start $page_url
-    else if contains -- $fish_browser[1] $graphical_browsers
-        set -l sh (__fish_posix_shell)
-        $sh -c '( "$@" ) &' -- $fish_browser $page_url
-    else
-        $fish_browser $page_url
-    end
-
-    # Show the online URL anyway in case we did not manage to open something successfully.
-    # (we can't check because we need to background it)
-    printf (_ 'help: If no help could be displayed, go to %s to view the documentation online.\n') $ext_url
 end
